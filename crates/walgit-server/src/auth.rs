@@ -641,7 +641,8 @@ impl Authenticator {
             return Ok(Principal {
                 name: forwarded.to_string(),
                 write: caller.write,
-                admin: self.is_admin(forwarded),
+                // Forwarding attributes pushes; it never delegates administration.
+                admin: false,
                 anonymous: false,
             });
         }
@@ -1217,6 +1218,34 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         cfg.server.auth.trusted_forwarders.clear();
         let auth = Authenticator::new(&cfg);
         assert_eq!(auth.authenticate(&headers).await.unwrap().name, "front");
+    }
+
+    #[tokio::test]
+    async fn forwarded_identity_never_grants_admin() {
+        let mut cfg = walgit_config::Config::default();
+        cfg.server.auth.mode = AuthMode::Token;
+        let mut provisioner = static_token("provisioner", "admin", true);
+        provisioner.admin = true;
+        cfg.server.auth.tokens = vec![static_token("front", "proxy", true), provisioner];
+        cfg.server.auth.trusted_forwarders = vec!["front".into(), "provisioner".into()];
+        cfg.server.auth.admin_domains = vec!["example.com".into()];
+        let auth = Authenticator::new(&cfg);
+
+        for token in ["proxy", "admin"] {
+            for name in ["provisioner", "user@example.com"] {
+                let mut headers = bearer(token);
+                headers.insert("x-walgit-principal", name.parse().unwrap());
+                let user = auth.require_write(&headers).await.unwrap();
+                assert_eq!(user.name, name);
+                assert!(!user.admin);
+                assert!(matches!(
+                    auth.require_admin(&headers).await,
+                    Err(AuthError::Forbidden)
+                ));
+            }
+        }
+        let admin = auth.require_admin(&bearer("admin")).await.unwrap();
+        assert_eq!(admin.name, "provisioner");
     }
 
     #[tokio::test]
