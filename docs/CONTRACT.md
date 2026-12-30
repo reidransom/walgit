@@ -94,8 +94,8 @@ impl LocalRepo {
   pub fn ls_refs(&self, args: &LsRefsArgs) -> Result<Vec<LsRefsLine>, GitError>;
   pub struct LsRefsArgs { pub ref_prefixes: Vec<String>, pub symrefs: bool, pub peel: bool, pub unborn: bool }
   /// v0 advertisement with capabilities.
-  pub fn advertise_refs_v0(&self, service: Service, out: &mut Vec<u8>) -> Result<(), GitError>;
-  pub enum Service { UploadPack, ReceivePack }  // FromStr("git-upload-pack"|"git-receive-pack")
+  pub fn advertise_refs_v0(&self, service: Service, out: &mut Vec<u8>, selectors: Option<&[String]>) -> Result<(), GitError>;
+  pub enum Service { UploadPack, ReceivePack, ReceivePackRequireEmpty }  // guarded variant selected by URL only
 
   // ---- upstream git helpers
   pub async fn git(&self, args: &[&str]) -> Result<std::process::Output, GitError>; // cwd=repo, GIT_DIR set
@@ -230,6 +230,13 @@ pub async fn serve(state: Arc<AppState>, shutdown: impl Future<Output=()> + Send
 // Routes (all under /{owner}/{repo}[.git]):
 //   GET  /info/refs?service=git-upload-pack|git-receive-pack   (v0 advert or v2 capability advert per Git-Protocol)
 //   POST /git-upload-pack   POST /git-receive-pack   (Content-Encoding: gzip supported; streaming both ways)
+// Guarded receive-pack only, under /{owner}/{repo}.git (write permission on both):
+//   GET  /require-empty/info/refs?service=git-receive-pack
+//        v0: walgit-require-empty, atomic, push-options (including unborn capabilities^{})
+//   POST /require-empty/git-receive-pack
+//        require atomic and exactly one walgit.require-empty=1 push option; consume it,
+//        preserve other options. The reserved option is invalid on the ordinary route.
+// Both go to the configured broker with the same suffix; no redirects, replay or local fallback.
 //   GET  /HEAD  GET /objects/info/packs (404 unless dumb enabled)
 //   POST /info/lfs/objects/batch  PUT/GET /info/lfs/objects/{oid}  POST /info/lfs/verify
 //   PUT  /  (create repo, write permission)   DELETE / (write permission)

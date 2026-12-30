@@ -506,6 +506,12 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   immediately before the conditional submission. Re-evaluate with the old IDs in batch order and
   on every manifest retry. The condition is not part of the durable transaction or its replay.
 
+- **D53 (2026-12-30): Guarded receive-pack is a distinct write URL.** Only `.git/require-empty`
+  offers `walgit-require-empty`, with `atomic` and `push-options`. A broker front relays both the
+  advertisement and the POST on that path, never redirects, retries or falls back locally. Require an
+  atomic push with one `walgit.require-empty=1`; reject the reserved option on ordinary pushes. A
+  receiver without the guarded path must reject the write rather than treat the option as metadata.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

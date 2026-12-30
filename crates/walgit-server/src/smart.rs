@@ -29,12 +29,27 @@ fn no_cache_headers() -> [(axum::http::HeaderName, &'static str); 3] {
         (axum::http::header::PRAGMA, "no-cache"),
     ]
 }
+
+fn push_broker_url(st: &AppState) -> Option<&str> {
+    st.cfg
+        .wal
+        .push_broker_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+}
+
+fn assigned_writer(st: &AppState, route: &RepoRoute) -> bool {
+    !st.cfg.has_role(walgit_config::Role::Maintain)
+        || st.cfg.placement.maintains(route.id.owner(), route.id.name())
+}
+
 /// `GET /{owner}/{repo}[.git]/info/refs?service=git-upload-pack|git-receive-pack`
 pub async fn info_refs(
     st: &AppState,
     route: &RepoRoute,
     headers: &HeaderMap,
     query: &str,
+    require_empty: bool,
 ) -> Result<Response, ApiError> {
     let service_param = parse_query(query, "service").unwrap_or_default();
     // Auth: read for upload-pack, write for receive-pack advertisement.
@@ -74,8 +89,29 @@ pub async fn info_refs(
         return Ok(git_err_response("git-receive-pack", &msg));
     }
 
+    if require_empty {
+        if walgit_wal::tasks::shutting_down()
+            || !st.cfg.placement.serves(route.id.owner(), route.id.name())
+            || !assigned_writer(st, route)
+        {
+            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+        if let Some(url) = push_broker_url(st) {
+            let principal = auth_result.map_err(auth_err)?;
+            return Ok(crate::forward::guarded(
+                url,
+                route,
+                headers,
+                None,
+                &principal,
+                st.cfg.wal.push_broker_token.as_deref(),
+            )
+            .await);
+        }
+    }
     let service = match service_param.as_str() {
         "git-upload-pack" => walgit_git::Service::UploadPack,
+        "git-receive-pack" if require_empty => walgit_git::Service::ReceivePackRequireEmpty,
         "git-receive-pack" => walgit_git::Service::ReceivePack,
         other => return Err(ApiError::BadRequest(format!("unknown service: {other}"))),
     };
@@ -83,6 +119,9 @@ pub async fn info_refs(
     let handle = open_repo(st, &route.id, is_receive).await?;
     // Advertisements need refs only: never wait for (or require) the pack set.
     let _guard = handle.sync_refs().await.map_err(wal_err)?;
+    if require_empty && !handle.serve_fits() {
+        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
 
     let protocol = walgit_git::pkt::Protocol::from_git_protocol_header(
         headers.get("git-protocol").and_then(|v| v.to_str().ok()),
@@ -746,6 +785,7 @@ pub async fn receive_pack(
     route: &RepoRoute,
     headers: &HeaderMap,
     mut body: Body,
+    require_empty: bool,
 ) -> Result<Response, ApiError> {
     let principal = st.auth.require_write(headers).await.map_err(auth_err)?;
     if let Some(msg) = push_url_must_be_git(st, route, headers) {
@@ -785,12 +825,7 @@ pub async fn receive_pack(
     // D28: the host that maintains a repository is its writer. A maintainer
     // that does not maintain this repository (the serverless host broker for
     // acme/monorepo) refuses at once, naming the writer.
-    if st.cfg.has_role(walgit_config::Role::Maintain)
-        && !st
-            .cfg
-            .placement
-            .maintains(route.id.owner(), route.id.name())
-    {
+    if !assigned_writer(st, route) {
         let writer = maintainer_of(st, &route.id)
             .await
             .unwrap_or_else(|| "its maintainer".into());
@@ -809,6 +844,19 @@ pub async fn receive_pack(
         .await;
     }
 
+    // Never retain a guarded request for fallback, even before delivery.
+    if require_empty && let Some(url) = push_broker_url(st) {
+        return Ok(crate::forward::guarded(
+            url,
+            route,
+            headers,
+            Some(body),
+            &principal,
+            st.cfg.wal.push_broker_token.as_deref(),
+        )
+        .await);
+    }
+
     // Buffering preserves a body, not permission to replay it. Only proven
     // pre-delivery failure permits local fallback; ambiguous delivery never does.
     // Larger (or unknown-length) requests stay fully streaming.
@@ -816,12 +864,7 @@ pub async fn receive_pack(
         .get("x-walgit-forwarded")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim() == "1");
-    if let Some(broker_url) = st
-        .cfg
-        .wal
-        .push_broker_url
-        .as_deref()
-        .filter(|url| !url.trim().is_empty())
+    if let Some(broker_url) = push_broker_url(st)
         && !already_forwarded
     {
         let content_len = headers
@@ -850,7 +893,7 @@ pub async fn receive_pack(
             broker_url,
             route,
             headers,
-            forward_body,
+            Some(forward_body),
             &principal,
             st.cfg.wal.push_broker_token.as_deref(),
         )
@@ -882,8 +925,6 @@ pub async fn receive_pack(
         }
     }
 
-    let handle = open_repo(st, &route.id, true).await?;
-
     let enc = headers
         .get(axum::http::header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok());
@@ -892,11 +933,16 @@ pub async fn receive_pack(
     // Parse commands + capabilities first (they need no objects); pack bytes
     // follow in `pack_reader`. Knowing the capabilities before the sync lets
     // us narrate the sync on band 2 when the client speaks side-band-64k.
-    let (txn, caps, pack_reader) = walgit_git::receive::parse(reader).await.map_err(git_err)?;
+    let (mut txn, caps, pack_reader) = walgit_git::receive::parse(reader)
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    if let Err(msg) = walgit_git::receive::check_require_empty(&mut txn, require_empty) {
+        return Ok(receive_response(refusal_report(&caps, &txn, msg).await));
+    }
+    let handle = open_repo(st, &route.id, true).await?;
     let pack_reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(pack_reader);
     // Wal's verify_txn treats empty string as the zero oid (create/delete).
     // receive::parse emits the 40-zero hex; normalize to empty for both ends.
-    let mut txn = txn;
     for u in &mut txn.updates {
         if is_zero_oid(&u.old_oid) {
             u.old_oid.clear();
@@ -941,6 +987,7 @@ pub async fn receive_pack(
             &handle,
             guard,
             txn,
+            require_empty,
             caps,
             pack_reader,
             &principal,
@@ -996,6 +1043,7 @@ pub async fn receive_pack(
             &handle,
             guard,
             txn,
+            require_empty,
             caps.clone(),
             pack_reader,
             &who,
@@ -1026,6 +1074,7 @@ async fn receive_pack_process(
     handle: &Arc<walgit_wal::RepoHandle>,
     _guard: walgit_wal::ReadGuard<'_>,
     txn: walgit_proto::v1::RefTransaction,
+    require_empty: bool,
     caps: walgit_git::receive::ReceiveCaps,
     pack_reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     principal: &crate::auth::Principal,
@@ -1140,7 +1189,7 @@ async fn receive_pack_process(
         _ => None,
     };
     let publish = handle
-        .publish_push_synced(pack_ref, txn, meta, false)
+        .publish_push_synced(pack_ref, txn, meta, require_empty)
         .instrument(tracing::info_span!("receive.publish"))
         .await;
     let (seq, per_ref_pub): (u64, Vec<(String, Result<(), String>)>) = match publish {

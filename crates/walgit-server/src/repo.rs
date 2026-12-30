@@ -32,7 +32,7 @@ pub fn parse_repo_route(path: &str) -> Option<RepoRoute> {
     let id: RepoId = format!("{owner}/{name}").parse().ok()?;
     Some(RepoRoute {
         id,
-        subpath: sub.trim_start_matches('/').to_string(),
+        subpath: sub.to_string(),
         had_git_suffix: had_git,
     })
 }

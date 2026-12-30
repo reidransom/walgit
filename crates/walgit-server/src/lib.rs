@@ -362,22 +362,27 @@ pub(crate) async fn dispatch_route(
 ) -> Response {
     let mut body = Some(body);
     let sub = route.subpath.as_str();
+    let require_empty = sub.starts_with("require-empty/");
     let result: Result<Response, ApiError> = async {
         match (&method, sub) {
             (&Method::GET | &Method::HEAD, s) if s.starts_with("packfiles/") => {
                 packfile_uri::get(st, route, &method, &headers, peer).await
             }
-            (&Method::GET, "info/refs") => {
+            (&Method::GET, "info/refs" | "require-empty/info/refs")
+                if !require_empty || (route.had_git_suffix && query == "service=git-receive-pack") =>
+            {
                 let _permit = acquire(st, route).await;
-                smart::info_refs(st, route, &headers, &query).await
+                smart::info_refs(st, route, &headers, &query, require_empty).await
             }
             (&Method::POST, "git-upload-pack") => {
                 let _permit = acquire(st, route).await;
                 smart::upload_pack(st, route, &headers, body.take().unwrap()).await
             }
-            (&Method::POST, "git-receive-pack") => {
+            (&Method::POST, "git-receive-pack" | "require-empty/git-receive-pack")
+                if !require_empty || (route.had_git_suffix && query.is_empty()) =>
+            {
                 let _permit = acquire(st, route).await;
-                smart::receive_pack(st, route, &headers, body.take().unwrap()).await
+                smart::receive_pack(st, route, &headers, body.take().unwrap(), require_empty).await
             }
             (&Method::POST, "info/lfs/objects/batch") => {
                 let bytes = collect_body(body.take().unwrap()).await?;

@@ -167,13 +167,16 @@ pub async fn parse<R: AsyncRead + Unpin>(
         loop {
             let line = pkt::read_pkt_line(&mut r).await?;
             match line {
-                None | Some(PktLine::Flush | PktLine::Delim | PktLine::ResponseEnd) => break,
+                Some(PktLine::Flush) => break,
+                None | Some(PktLine::Delim | PktLine::ResponseEnd) => {
+                    return Err(GitError::Protocol("missing push-options flush".into()));
+                }
                 Some(PktLine::Data(b)) => {
-                    push_options.push(
-                        String::from_utf8_lossy(&b)
-                            .trim_end_matches('\n')
-                            .to_string(),
-                    );
+                    let option = b.strip_suffix(b"\n").unwrap_or(&b);
+                    if option.contains(&0) || option.contains(&b'\n') {
+                        return Err(GitError::Protocol("invalid push option".into()));
+                    }
+                    push_options.push(String::from_utf8_lossy(option).into_owned());
                 }
             }
         }
@@ -185,6 +188,35 @@ pub async fn parse<R: AsyncRead + Unpin>(
         atomic,
     };
     Ok((txn, caps, PrefixedReader::new(Vec::new(), r)))
+}
+
+/// Validate the reserved push option against the write URL. Consume it so
+/// only ordinary push options enter the durable transaction and metadata.
+pub fn check_require_empty(
+    txn: &mut walgit_proto::v1::RefTransaction,
+    require_empty: bool,
+) -> Result<(), &'static str> {
+    const REQUIRED: &str = "require-empty needs exactly one walgit.require-empty=1";
+    if require_empty && !txn.atomic {
+        return Err("require-empty needs an atomic push");
+    }
+    let mut reserved = None;
+    for (index, option) in txn.push_options.iter().enumerate() {
+        if option != "walgit.require-empty" && !option.starts_with("walgit.require-empty=") {
+            continue;
+        }
+        if !require_empty {
+            return Err("walgit.require-empty is reserved for the /require-empty URL");
+        }
+        if reserved.is_some() || option != "walgit.require-empty=1" {
+            return Err(REQUIRED);
+        }
+        reserved = Some(index);
+    }
+    if require_empty {
+        txn.push_options.remove(reserved.ok_or(REQUIRED)?);
+    }
+    Ok(())
 }
 
 fn parse_command_line(b: &[u8]) -> Result<(walgit_proto::v1::RefUpdate, String), GitError> {

@@ -2,7 +2,8 @@
 //! writer that batches the manifest CAS for many small repositories.
 //!
 //! The request body and broker response are deliberately kept as streams.  A
-//! front falls back only before delivery (preflight or connection failure).
+//! front falls back only before delivery of an ordinary push. Guarded
+//! discovery and pushes must reach the broker or fail.
 //! A gateway response or loss after connection can follow a committed push;
 //! neither permits local replay. Redirects and transport retries are disabled.
 //!
@@ -15,8 +16,8 @@ use std::time::Instant;
 
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderValue, header},
-    response::Response,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use futures::StreamExt;
 
@@ -32,23 +33,58 @@ pub enum ForwardOutcome {
     Ambiguous,
 }
 
-/// Stream one receive-pack request to the broker and stream its response back.
-/// `X-Walgit-Forwarded: 1` is added by the caller and must not be forwarded again.
+/// Guarded discovery and POST use the same writer, even when a client sets
+/// the forwarding marker itself. Refuse a loop rather than writing locally.
+pub(crate) async fn guarded(
+    broker_url: &str,
+    route: &RepoRoute,
+    headers: &HeaderMap,
+    body: Option<Body>,
+    principal: &Principal,
+    broker_token: Option<&str>,
+) -> Response {
+    if headers.contains_key("x-walgit-forwarded") {
+        return (StatusCode::BAD_GATEWAY, "push broker forwarding loop").into_response();
+    }
+    // Never let a configured query or fragment swallow the guarded path.
+    if broker_url.contains(['?', '#']) {
+        return (StatusCode::BAD_GATEWAY, "invalid push broker URL").into_response();
+    }
+    let discovery = body.is_none();
+    match receive_pack(broker_url, route, headers, body, principal, broker_token).await {
+        ForwardOutcome::Response(r) if r.status().is_redirection() => {
+            (StatusCode::BAD_GATEWAY, "push broker redirect refused").into_response()
+        }
+        ForwardOutcome::Response(r) => r,
+        ForwardOutcome::Ambiguous if !discovery => (
+            StatusCode::BAD_GATEWAY,
+            "push broker response lost; outcome unknown; inspect remote refs before retrying",
+        )
+            .into_response(),
+        ForwardOutcome::Fallback | ForwardOutcome::Ambiguous => {
+            (StatusCode::SERVICE_UNAVAILABLE, "push broker unavailable").into_response()
+        }
+    }
+}
+
+/// Stream a receive-pack POST or relay its discovery (no body). Only the
+/// dispatcher's exact receive paths are used, including any guarded suffix.
 #[tracing::instrument(name = "push.forward", skip_all)]
 pub async fn receive_pack(
     broker_url: &str,
     route: &RepoRoute,
     headers: &HeaderMap,
-    body: Body,
+    body: Option<Body>,
     principal: &Principal,
     broker_token: Option<&str>,
 ) -> ForwardOutcome {
     let started = Instant::now();
     let endpoint = format!(
-        "{}/{}/{}.git/git-receive-pack",
+        "{}/{}/{}.git/{}",
         broker_url.trim_end_matches('/'),
         route.id.owner(),
-        route.id.name()
+        route.id.name(),
+        route.subpath
     );
     let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -57,12 +93,14 @@ pub async fn receive_pack(
     else {
         return ForwardOutcome::Fallback;
     };
-    let stream = body
-        .into_data_stream()
-        .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string())));
-    let mut request = client
-        .post(&endpoint)
-        .body(reqwest::Body::wrap_stream(stream));
+    let mut request = if let Some(body) = body {
+        let stream = body
+            .into_data_stream()
+            .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string())));
+        client.post(&endpoint).body(reqwest::Body::wrap_stream(stream))
+    } else {
+        client.get(&endpoint).query(&[("service", "git-receive-pack")])
+    };
 
     for name in [
         header::CONTENT_TYPE,
@@ -91,10 +129,12 @@ pub async fn receive_pack(
         } else {
             tracing::warn!(
                 elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "push broker token unset (wal.push_broker_token / WALGIT_BROKER_TOKEN); falling back"
+                "push broker token unset (wal.push_broker_token / WALGIT_BROKER_TOKEN)"
             );
             return ForwardOutcome::Fallback;
         }
+    } else if let Some(token) = broker_token.filter(|v| !v.is_empty()) {
+        request = request.bearer_auth(token);
     }
 
     let response = match request.send().await {

@@ -40,6 +40,7 @@ fn v0_key(repo: &str, version: Option<&Version>, service: walgit_git::Service) -
         variant: match service {
             walgit_git::Service::UploadPack => 0,
             walgit_git::Service::ReceivePack => 1,
+            walgit_git::Service::ReceivePackRequireEmpty => 3,
         },
         prefixes: Vec::new(),
         symrefs: false,

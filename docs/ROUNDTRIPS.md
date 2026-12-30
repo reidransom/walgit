@@ -40,6 +40,7 @@ right shape. This document is the thinking tool; apply it to every protocol chan
 | Operation | Depth | Requests | Where |
 |---|---|---|---|
 | Any read (`info/refs`, ls-refs, web refs/resolve) | 1 cond GET (or 0 within `freshness_ttl`) | 1 | `sync.rs::freshness_check` |
+| Guarded receive discovery | same refs read at the writer; a configured frontend relays the HTTP request instead of doing its own refs read | 1 warm bucket request (0 within TTL); no frontend bucket read or capability probe | `smart.rs`, `forward.rs` |
 | Cold Refs sync | 1 manifest GET → 1 round (checkpoint refs ∥ log tail segments) | no checkpoint: 1 + tail (2 with one segment); checkpoint: 2 + tail | `registry.rs::open`, `sync.rs` |
 | Old checkpoint without inline refs descriptor | manifest GET → committed checkpoint metadata GET → its refs GET (tail can overlap) | one additional GET compared with a new descriptor; the old address must come from committed metadata, never a guessed sequence path | `snapshots.rs::checkpoint_snapshot` |
 | Push request / publish (`process_batch`), including require-empty | 1 freshness GET → pack PUT ∥ idx PUT ∥ log PUT (1 round) → manifest CAS (1 round) | request: 5; already-synced publish: 4. Emptiness uses the same working refs; contention invalidates the freshness TTL before retry. | `publish.rs` |

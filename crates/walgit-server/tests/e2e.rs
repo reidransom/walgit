@@ -683,6 +683,192 @@ async fn shallow_clone_then_unshallow() -> TestResult {
     Ok(())
 }
 
+const REQUIRE_EMPTY: &str = "--push-option=walgit.require-empty=1";
+
+fn rejected_pair(src: &TestRepo, url: &str, options: &[&str], reason: &str) -> TestResult {
+    let result = Command::new("git")
+        .current_dir(&**src)
+        .arg("push")
+        .args(options)
+        .args([url, "main", "topic"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{options:?} succeeded: {stderr}");
+    assert!(stderr.contains(reason), "{options:?}: {stderr}");
+    assert!(
+        stderr.contains("main") && stderr.contains("topic"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn require_empty_guarded_discovery_is_distinct_and_receive_only() -> TestResult {
+    let server = Server::start().await?;
+    server.put_repo("t", "r").await?;
+    let client = reqwest::Client::new();
+    for suffix in ["", "/require-empty", "", "/require-empty"] {
+        let advert = server
+            .get_text(
+                &format!("/t/r.git{suffix}/info/refs?service=git-receive-pack"),
+                &[],
+            )
+            .await?;
+        let (_, caps) = advert.split_once("capabilities^{}\0").context("unborn")?;
+        let has = |cap| caps.split_ascii_whitespace().any(|s| s == cap);
+        assert!(has("atomic") && has("push-options"));
+        assert_eq!(has("walgit-require-empty"), !suffix.is_empty());
+    }
+    for (method, path) in [
+        ("GET", "r.git/require-empty/info/refs"),
+        ("GET", "r.git/require-empty/info/refs?service=git-upload-pack"),
+        ("GET", "r.git/require-empty/info/refs?service=git-receive-pack&x=1"),
+        ("GET", "r/require-empty/info/refs?service=git-receive-pack"),
+        ("GET", "r.git//require-empty/info/refs?service=git-receive-pack"),
+        ("GET", "r/api/require-empty/info/refs?service=git-receive-pack"),
+        ("GET", "r/api-browser/require-empty/info/refs?service=git-receive-pack"),
+        ("HEAD", "r.git/require-empty/info/refs?service=git-receive-pack"),
+        ("GET", "r.git/require-empty/git-receive-pack"),
+        ("POST", "r.git/require-empty/info/refs?service=git-receive-pack"),
+        ("POST", "r.git/require-empty/git-upload-pack"),
+        ("POST", "r.git/require-empty/git-receive-pack/"),
+        ("POST", "r.git/require-empty/git-receive-pack?service=git-receive-pack"),
+        ("POST", "r/require-empty/git-receive-pack"),
+        ("POST", "r.git//require-empty/git-receive-pack"),
+        ("POST", "r/api/require-empty/git-receive-pack"),
+        ("POST", "r/api-browser/require-empty/git-receive-pack"),
+    ] {
+        let response = client
+            .request(method.parse()?, format!("{}/t/{path}", server.base_url))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 404, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn require_empty_stock_git_direct_and_brokered() -> TestResult {
+    let writer = Server::start().await?;
+    let front = writer
+        .start_sibling_with(|cfg| cfg.wal.push_broker_url = Some(writer.base_url.clone()))
+        .await?;
+    let reader = writer.start_sibling_with(|_| {}).await?;
+    let src = TestRepo::synthetic(1, 1)?;
+    let main = git_in(&src, &["rev-parse", "main"])?;
+    let topic = git_in(&src, &["commit-tree", "HEAD^{tree}", "-m", "other root"])?;
+    git_in(&src, &["branch", "topic", topic.trim()])?;
+    for (repo, server) in [("direct", &writer), ("brokered", &front)] {
+        writer.put_repo("t", repo).await?;
+        let remote = server.repo_url("t", repo);
+        let guarded = format!("{remote}/require-empty");
+        for options in [
+            &["--atomic"][..],
+            &["--atomic", "-o", "other=1"],
+            &["--no-atomic", REQUIRE_EMPTY],
+            &["--atomic", REQUIRE_EMPTY, REQUIRE_EMPTY],
+            &["--atomic", "-o", "walgit.require-empty"],
+            &["--atomic", "-o", "walgit.require-empty="],
+            &["--atomic", "-o", "walgit.require-empty=0"],
+            &["--atomic", "-o", "walgit.require-empty=1 "],
+            &["--atomic", REQUIRE_EMPTY, "-o", "walgit.require-empty=0"],
+        ] {
+            rejected_pair(&src, &guarded, options, "require-empty needs")?;
+        }
+        rejected_pair(&src, &remote, &["--atomic", REQUIRE_EMPTY], "reserved")?;
+        assert!(reader.ls_remote("t", repo).await?.is_empty());
+        assert!(reader.read_log("t", repo).await?.is_empty());
+
+        git_in(
+            &src,
+            &[
+                "push",
+                "--atomic",
+                "-o",
+                "first",
+                REQUIRE_EMPTY,
+                "-o",
+                "last",
+                &guarded,
+                "main",
+                "topic",
+            ],
+        )?;
+        let log = reader.read_log("t", repo).await?;
+        let [entry] = log.as_slice() else {
+            anyhow::bail!("expected one atomic transaction: {log:?}");
+        };
+        let txn = entry.txn.as_ref().context("missing ref transaction")?;
+        assert!(txn.atomic);
+        assert_eq!(txn.updates.len(), 2);
+        assert_eq!(txn.push_options, ["first", "last"]);
+        assert_eq!(entry.meta.get("push_options").unwrap(), "first\nlast");
+        let refs = reader.ls_remote("t", repo).await?;
+        assert!(refs.contains(&format!("{}\trefs/heads/main", main.trim())));
+        assert!(refs.contains(&format!("{}\trefs/heads/topic", topic.trim())));
+        assert_eq!(refs.matches("refs/").count(), 2);
+        let advert = server
+            .get_text(
+                &format!("/t/{repo}.git/require-empty/info/refs?service=git-receive-pack"),
+                &[],
+            )
+            .await?;
+        assert!(advert.contains("refs/heads/main\0") && advert.contains("walgit-require-empty"));
+        git_in(
+            &src,
+            &["push", "--atomic", "-o", "ci=yes", &remote, "main:later"],
+        )?;
+        let log = reader.read_log("t", repo).await?;
+        assert_eq!(log.len(), 2);
+        assert_eq!(log.last().unwrap().meta.get("push_options").unwrap(), "ci=yes");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn require_empty_preserves_unrelated_refs_and_enforces_policy() -> TestResult {
+    let writer = Server::start().await?;
+    let front = writer
+        .start_sibling_with(|cfg| cfg.wal.push_broker_url = Some(writer.base_url.clone()))
+        .await?;
+    let src = TestRepo::synthetic(2, 1)?;
+    git_in(&src, &["branch", "topic", "HEAD~"])?;
+    for (name, server) in [("direct", &writer), ("brokered", &front)] {
+        for kind in ["heads", "tags", "protected"] {
+            let repo = format!("{name}-{kind}");
+            writer.put_repo("t", &repo).await?;
+            let remote = server.repo_url("t", &repo);
+            let guarded = format!("{remote}/require-empty");
+            let reason = if kind == "protected" {
+                reqwest::Client::new()
+                    .put(format!("{}/t/{repo}/policy", writer.base_url))
+                    .json(&serde_json::json!({
+                        "version": 1,
+                        "rules": [{
+                            "name": "no-topic",
+                            "match": {"refs": ["refs/heads/topic"]},
+                            "effect": {"protect": {"restricts": ["create"]}}
+                        }]
+                    }))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                "no-topic"
+            } else {
+                git_in(&src, &["push", &remote, &format!("HEAD:refs/{kind}/other")])?;
+                "repository is not empty"
+            };
+            let before = writer.ls_remote("t", &repo).await?;
+            let history = writer.read_log("t", &repo).await?;
+            assert_eq!(before.is_empty(), kind == "protected");
+            rejected_pair(&src, &guarded, &["--atomic", REQUIRE_EMPTY], reason)?;
+            assert_eq!(writer.ls_remote("t", &repo).await?, before);
+            assert_eq!(writer.read_log("t", &repo).await?, history);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn atomic_push_rejects_all_refs_when_one_is_non_ff() -> TestResult {
     let server = Server::start().await?;
@@ -2397,6 +2583,11 @@ async fn receive_pack_denials_preserve_http_status_and_do_not_create_repositorie
                 for (method, suffix) in [
                     (reqwest::Method::GET, "info/refs?service=git-receive-pack"),
                     (reqwest::Method::POST, "git-receive-pack"),
+                    (
+                        reqwest::Method::GET,
+                        "require-empty/info/refs?service=git-receive-pack",
+                    ),
+                    (reqwest::Method::POST, "require-empty/git-receive-pack"),
                 ] {
                     let mut request = client
                         .request(method, format!("{url}/{suffix}"))

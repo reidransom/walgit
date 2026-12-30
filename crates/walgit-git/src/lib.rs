@@ -408,6 +408,8 @@ impl LsRefsLine {
 pub enum Service {
     UploadPack,
     ReceivePack,
+    /// Same Git service, distinct write URL and v0 capability set.
+    ReceivePackRequireEmpty,
 }
 
 impl std::str::FromStr for Service {
@@ -425,7 +427,7 @@ impl Service {
     pub fn as_str(&self) -> &'static str {
         match self {
             Service::UploadPack => "git-upload-pack",
-            Service::ReceivePack => "git-receive-pack",
+            Service::ReceivePack | Service::ReceivePackRequireEmpty => "git-receive-pack",
         }
     }
 }
@@ -2977,10 +2979,17 @@ fn capabilities_for(service: Service, format: ObjectFormat) -> String {
              no-progress include-tag allow-tip-sha1-in-want allow-reachable-sha1-in-want filter \
              object-format={of} {agent}"
         ),
-        Service::ReceivePack => format!(
-            "report-status report-status-v2 delete-refs side-band-64k quiet atomic ofs-delta \
-             push-options object-format={of} {agent}"
-        ),
+        Service::ReceivePack | Service::ReceivePackRequireEmpty => {
+            let extra = if service == Service::ReceivePackRequireEmpty {
+                " walgit-require-empty"
+            } else {
+                ""
+            };
+            format!(
+                "report-status report-status-v2 delete-refs side-band-64k quiet atomic ofs-delta \
+                 push-options{extra} object-format={of} {agent}"
+            )
+        }
     }
 }
 

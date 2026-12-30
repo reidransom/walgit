@@ -111,7 +111,7 @@ max_batch = 64                    # max pushes per batched index update
 # push_broker_url = ""            # forward receive-pack to a single-writer broker host (empty = publish locally)
 # push_broker_token = ""          # static token this host presents to the broker (or WALGIT_BROKER_TOKEN); the broker
                                   # lists it in server.auth.tokens and its principal in trusted_forwarders
-push_broker_buffer_bytes = "64MiB" # largest receive-pack body kept replayable for broker → local fallback
+push_broker_buffer_bytes = "64MiB" # ordinary pushes only: pre-delivery fallback; require-empty never falls back
 snapshot_every_entries = 256      # checkpoint (ref snapshot + pack inventory, log folded) every N entries …
 checkpoint_interval = "1h"        # … or when the last checkpoint is this old (0 = off) …
 checkpoint_tail_bytes = "8MiB"    # … or when the log tail after it exceeds this (0 = off); refs-level work

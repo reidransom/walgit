@@ -60,6 +60,54 @@ async fn parse_receive_pack_commands_and_push_options() {
 }
 
 #[tokio::test]
+async fn require_empty_consumes_exactly_one_option_and_leaves_pack_bytes() {
+    let command = format!(
+        "{} {} refs/heads/x\0atomic push-options",
+        "0".repeat(40),
+        "a".repeat(40)
+    );
+    let mut body = Vec::new();
+    encode_data(&mut body, command.as_bytes());
+    encode_flush(&mut body);
+    for option in ["ci", "walgit.require-empty=1", "walgit.require-empty-note=x"] {
+        encode_data(&mut body, option.as_bytes());
+    }
+    encode_flush(&mut body);
+    body.extend_from_slice(b"PACK");
+    let (mut txn, _, mut reader) = receive::parse(body.as_slice()).await.unwrap();
+    assert!(receive::check_require_empty(&mut txn, false).is_err());
+    receive::check_require_empty(&mut txn, true).unwrap();
+    assert_eq!(txn.push_options, ["ci", "walgit.require-empty-note=x"]);
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"PACK");
+}
+
+#[tokio::test]
+async fn require_empty_rejects_truncated_or_injected_options() {
+    let mut prefix = Vec::new();
+    let line = format!(
+        "{} {} refs/heads/x\0atomic push-options",
+        "0".repeat(40),
+        "a".repeat(40)
+    );
+    encode_data(&mut prefix, line.as_bytes());
+    encode_flush(&mut prefix);
+    for option in [
+        "walgit.require-empty=1\n\n",
+        "walgit.require-empty=1\0",
+        "ci\nwalgit.require-empty=1",
+    ] {
+        let mut body = prefix.clone();
+        encode_data(&mut body, option.as_bytes());
+        encode_flush(&mut body);
+        assert!(receive::parse(body.as_slice()).await.is_err());
+    }
+    encode_data(&mut prefix, b"walgit.require-empty=1");
+    assert!(receive::parse(prefix.as_slice()).await.is_err());
+}
+
+#[tokio::test]
 async fn parse_receive_rejects_newline_in_ref_name() {
     let zero = "0".repeat(40);
     let new = "a".repeat(40);

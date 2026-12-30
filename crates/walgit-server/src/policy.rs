@@ -509,6 +509,13 @@ pub fn evaluate(
         }
     }
     if txn.atomic && per_ref.iter().any(|(_, r)| r.is_err()) {
+        // The whole transaction is refused. Do not acknowledge a sibling
+        // ref that Git would otherwise report (and track) as pushed.
+        for (_, status) in &mut per_ref {
+            if status.is_ok() {
+                *status = Err("atomic transaction failed".into());
+            }
+        }
         return Eval {
             publish: RefTransaction {
                 updates: Vec::new(),
@@ -885,6 +892,7 @@ mod tests {
         assert!(ev.any_denied());
         assert!(!ev.any_allowed());
         assert_eq!(ev.per_ref.len(), 2);
+        assert!(ev.per_ref.iter().all(|(_, status)| status.is_err()));
     }
 
     #[test]

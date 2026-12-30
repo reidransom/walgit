@@ -98,6 +98,13 @@ connectivity and policy, uploads `pack ∥ idx ∥ log entry`, then CASes the ma
 re-validates every ref's old value and retries. Concurrent pushes to one repository on one instance are group
 committed into one CAS. The client sees `ok` only after the bucket does.
 
+**Push only to an empty repository**: use the special URL for this push, not for the saved remote:
+`git push --atomic -o walgit.require-empty=1 <repo>.git/require-empty main topic`.
+The receiving writer rejects the entire push if any ref other than `HEAD` already exists, including
+an unrelated tag. An unborn `HEAD` is fine. Require `walgit-require-empty`, `atomic` and `push-options`
+in that URL's authenticated receive-pack advertisement. Never retry on the ordinary URL. A lost reply
+can follow a successful push: inspect the refs on the ordinary remote before taking any further action.
+
 **A read**: one conditional GET of the manifest; 304 → serve from the local copy, 200 → apply the new entries.
 What "apply" means depends on what the request needs: **refs** (snapshot + log → `packed-refs`, no packs:
 advertisements, the API), **serve** (the pack set *as this machine can hold it*: small packs and the
