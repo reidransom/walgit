@@ -502,6 +502,10 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   so existing cached repositories cannot retain the unsafe setting. Re-enable only after a
   reproducible Git fix and end-to-end clone verification on this pack graph.
 
+- **D52 (2026-12-30): Require-empty is a ref transaction precondition.** Only HEAD may exist
+  immediately before the conditional submission. Re-evaluate with the old IDs in batch order and
+  on every manifest retry. The condition is not part of the durable transaction or its replay.
+
 ## 5. Working rules
 
 - **No backwards compatibility (pre-1.0, banner at top):** change the shape and delete the old one in the same

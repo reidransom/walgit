@@ -198,6 +198,10 @@ impl RepoHandle {
   /// Then apply refs locally. Coalesces concurrent publishes on this handle (wal.batch_window/max_batch).
   pub async fn publish_push(&self, pack: Option<IngestedPack>, txn: RefTransaction, meta: HashMap<String,String>)
       -> Result<PublishResult, WalError>;
+  /// After caller sync. If require_empty, reject every command when any non-HEAD ref exists
+  /// immediately before this transaction, including prior accepted changes in the same batch.
+  pub async fn publish_push_synced(&self, pack: Option<IngestedPack>, txn: RefTransaction,
+      meta: HashMap<String,String>, require_empty: bool) -> Result<PublishResult, WalError>;
   pub struct PublishResult { pub seq: u64, pub per_ref: Vec<(String, Result<(), RefError>)> }
   pub async fn publish_ref_update(&self, txn: RefTransaction, meta) -> Result<PublishResult, WalError>;
   /// COMPACT entry: new pack (already local, e.g. from LocalRepo::repack) superseding `supersedes`.

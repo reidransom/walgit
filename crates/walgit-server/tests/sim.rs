@@ -442,7 +442,7 @@ impl Pusher {
         // second conditional manifest GET to every healthy push.
         match tokio::time::timeout(
             timeout,
-            handle.publish_push_synced(ingested, txn, HashMap::new()),
+            handle.publish_push_synced(ingested, txn, HashMap::new(), false),
         )
         .await
         {

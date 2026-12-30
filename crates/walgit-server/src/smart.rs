@@ -1140,7 +1140,7 @@ async fn receive_pack_process(
         _ => None,
     };
     let publish = handle
-        .publish_push_synced(pack_ref, txn, meta)
+        .publish_push_synced(pack_ref, txn, meta, false)
         .instrument(tracing::info_span!("receive.publish"))
         .await;
     let (seq, per_ref_pub): (u64, Vec<(String, Result<(), String>)>) = match publish {

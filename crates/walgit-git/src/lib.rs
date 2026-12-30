@@ -511,6 +511,18 @@ impl RefView {
             head_target: None,
         }
     }
+    /// No effective refs other than HEAD. A base ref covered by a deletion
+    /// no longer counts; stop at the first surviving ref without copying.
+    pub fn is_empty(&self) -> bool {
+        self.overlay
+            .iter()
+            .all(|(name, value)| name == "HEAD" || value.is_none())
+            && self
+                .base
+                .refs
+                .iter()
+                .all(|r| r.name == "HEAD" || self.overlay.contains_key(&r.name))
+    }
     /// Current oid (or symbolic target for symrefs) of `name`; `None` = absent.
     pub fn get(&self, name: &str) -> Option<String> {
         if let Some(v) = self.overlay.get(name) {

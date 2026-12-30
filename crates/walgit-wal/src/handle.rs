@@ -958,7 +958,7 @@ impl RepoHandle {
         txn: walgit_proto::v1::RefTransaction,
         meta: HashMap<String, String>,
     ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish(pack, txn, meta, false).await
+        self.enqueue_publish(pack, txn, meta, false, false, None).await
     }
 
     /// Publish a push when the caller has already completed `sync()`.
@@ -966,14 +966,17 @@ impl RepoHandle {
     /// Receive-pack holds a read guard while parsing and ingesting the pack.
     /// Reusing that freshness check avoids a second conditional manifest GET
     /// before the publisher's first CAS attempt. The publisher still syncs
-    /// after every CAS conflict.
+    /// after every CAS conflict. `require_empty` requires no non-HEAD refs
+    /// at this transaction's position in the committed batch.
     pub async fn publish_push_synced(
         &self,
         pack: Option<walgit_git::IngestedPack>,
         txn: walgit_proto::v1::RefTransaction,
         meta: HashMap<String, String>,
+        require_empty: bool,
     ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish(pack, txn, meta, true).await
+        self.enqueue_publish(pack, txn, meta, true, require_empty, None)
+            .await
     }
 
     /// Publish with an explicit entry time (history replay into the WAL): the
@@ -990,10 +993,11 @@ impl RepoHandle {
         meta: HashMap<String, String>,
         at: std::time::SystemTime,
     ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish_at(
+        self.enqueue_publish(
             pack,
             txn,
             meta,
+            false,
             false,
             Some(walgit_proto::time::from_system(at)),
         )
@@ -1006,16 +1010,7 @@ impl RepoHandle {
         txn: walgit_proto::v1::RefTransaction,
         meta: HashMap<String, String>,
         synced: bool,
-    ) -> Result<PublishResult, WalError> {
-        self.enqueue_publish_at(pack, txn, meta, synced, None).await
-    }
-
-    async fn enqueue_publish_at(
-        &self,
-        pack: Option<walgit_git::IngestedPack>,
-        txn: walgit_proto::v1::RefTransaction,
-        meta: HashMap<String, String>,
-        synced: bool,
+        require_empty: bool,
         created_at: Option<prost_types::Timestamp>,
     ) -> Result<PublishResult, WalError> {
         if pack.is_some() && txn.updates.is_empty() {
@@ -1031,6 +1026,7 @@ impl RepoHandle {
             txn,
             meta,
             synced,
+            require_empty,
             created_at,
             response: tx,
         };

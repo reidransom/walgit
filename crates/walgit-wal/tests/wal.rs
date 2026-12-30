@@ -316,6 +316,223 @@ async fn test_two_registries_cross_sync() {
     );
 }
 
+async fn assert_replayed(
+    store: walgit_store::DynStore,
+    id: &RepoId,
+    expected_refs: &[(&str, &str)],
+    expected_txns: &[RefTransaction],
+) {
+    let cache = tempfile::tempdir().unwrap();
+    let reader = Registry::new(store, Arc::new(make_config(cache.path(), 0)))
+        .open(id)
+        .await
+        .unwrap();
+    let _guard = reader.sync().await.unwrap();
+    let refs = reader.local().refs().unwrap();
+    assert_eq!(
+        refs.refs
+            .iter()
+            .map(|r| (r.name.as_str(), r.oid.as_str()))
+            .collect::<Vec<_>>(),
+        expected_refs
+    );
+    let history = reader.read_log(1, None).await.unwrap();
+    assert_eq!(
+        history
+            .into_iter()
+            .map(|e| e.txn.unwrap())
+            .collect::<Vec<_>>(),
+        expected_txns
+    );
+}
+
+fn assert_not_empty(result: &walgit_wal::PublishResult) {
+    assert_eq!(result.seq, 0);
+    assert_eq!(result.per_ref.len(), 2);
+    for (_, status) in &result.per_ref {
+        assert!(status.as_ref().unwrap_err().to_string().contains("not empty"));
+    }
+}
+
+#[tokio::test]
+async fn require_empty_observes_ordered_batch_including_deletes_and_head() {
+    let cache = tempfile::tempdir().unwrap();
+    let store = MemoryStore::shared();
+    let mut config = make_config(cache.path(), 50);
+    config.wal.max_batch = 6;
+    let registry = Registry::new(store.clone(), Arc::new(config));
+    let id = repo_id("test", "ordered");
+    let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    let work = WorkRepo::new();
+    let oid = work.commit("first", "data");
+    let pack = ingest_pack_data(&handle, work.create_pack()).await;
+    let initial = make_txn(vec![
+        ("refs/heads/old", "", &oid),
+        ("refs/tags/keep", "", &oid),
+    ]);
+    let pair = make_txn(vec![("refs/heads/a", "", &oid), ("refs/heads/b", "", &oid)]);
+    let guarded = || handle.publish_push_synced(None, pair.clone(), HashMap::new(), true);
+    let follow = make_txn(vec![("refs/heads/later", "", &oid)]);
+
+    // On the current-thread runtime join! enqueues the requests before the
+    // publisher polls. Verify actual batching via the committed segments.
+    let (first, blocked, last) = tokio::join!(
+        handle.publish_push(pack, initial.clone(), HashMap::new()),
+        guarded(),
+        handle.publish_ref_update(follow.clone(), HashMap::new()),
+    );
+    assert_eq!(first.unwrap().seq, 1);
+    assert_not_empty(&blocked.unwrap());
+    assert_eq!(last.unwrap().seq, 2);
+    assert_eq!(handle.manifest().log_segments.len(), 1);
+    assert_replayed(
+        store.clone(),
+        &id,
+        &[
+            ("refs/heads/later", &oid),
+            ("refs/heads/old", &oid),
+            ("refs/tags/keep", &oid),
+        ],
+        &[initial.clone(), follow.clone()],
+    )
+    .await;
+
+    // Fold prior creations into the base; the next batch must consult its
+    // overlay of tombstones instead of counting snapshot entries.
+    assert_eq!(handle.local().refs().unwrap().refs.len(), 3);
+    let branches = make_txn(vec![
+        ("refs/heads/old", &oid, ""),
+        ("refs/heads/later", &oid, ""),
+    ]);
+    let tag = make_txn(vec![("refs/tags/keep", &oid, "")]);
+    let head = RefTransaction {
+        updates: vec![RefUpdate {
+            name: "HEAD".into(),
+            new_symbolic_target: "refs/heads/a".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (deleted, blocked, removed, moved, accepted, later) = tokio::join!(
+        handle.publish_ref_update(branches.clone(), HashMap::new()),
+        guarded(),
+        handle.publish_ref_update(tag.clone(), HashMap::new()),
+        handle.publish_ref_update(head.clone(), HashMap::new()),
+        guarded(),
+        handle.publish_ref_update(follow.clone(), HashMap::new()),
+    );
+    assert_eq!(deleted.unwrap().seq, 3);
+    assert_not_empty(&blocked.unwrap());
+    assert_eq!(removed.unwrap().seq, 4);
+    assert_eq!(moved.unwrap().seq, 5);
+    assert_eq!(accepted.unwrap().seq, 6);
+    assert_eq!(later.unwrap().seq, 7);
+    assert_eq!(handle.manifest().log_segments.len(), 2);
+    assert_replayed(
+        store,
+        &id,
+        &[
+            ("refs/heads/a", &oid),
+            ("refs/heads/b", &oid),
+            ("refs/heads/later", &oid),
+        ],
+        &[initial, follow.clone(), branches, tag, head, pair, follow],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn require_empty_rechecks_manifest_after_competing_creation() {
+    use walgit_store::fault::FaultStore;
+    let cache = tempfile::tempdir().unwrap();
+    let store = MemoryStore::shared();
+    let link = FaultStore::new(store.clone(), "delayed", 1);
+    let mut cfg = make_config(&cache.path().join("slow"), 0);
+    cfg.wal.freshness_ttl = Duration::from_secs(30);
+    let slow = Registry::new(link.clone(), Arc::new(cfg));
+    let fast = Registry::new(
+        store.clone(),
+        Arc::new(make_config(&cache.path().join("fast"), 0)),
+    );
+    let work = WorkRepo::new();
+    let tip = work.commit("first", "incoming");
+    for conditional in [false, true] {
+        let id = repo_id("test", if conditional { "race" } else { "import" });
+        let a = slow.create(&id, ObjectFormat::Sha1).await.unwrap();
+        let b = fast.open(&id).await.unwrap();
+        drop(a.sync().await.unwrap());
+        drop(b.sync().await.unwrap());
+        let pack_a = ingest_pack_data(&a, work.create_pack()).await;
+        let pack_b = ingest_pack_data(&b, work.create_pack()).await;
+        let pair = make_txn(vec![
+            ("refs/heads/left", "", &tip),
+            ("refs/heads/right", "", &tip),
+        ]);
+        let winner = make_txn(vec![("refs/heads/other", "", &tip)]);
+        let gate = link.gate_next("put", "manifest.pb");
+        let (loser, won) = tokio::join!(
+            a.publish_push_synced(pack_a, pair, HashMap::new(), true),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), gate.entered())
+                    .await
+                    .unwrap();
+                // B burns A's uncommitted log slot and commits before A's CAS.
+                let result = b
+                    .publish_push_synced(pack_b, winner.clone(), HashMap::new(), conditional)
+                    .await;
+                gate.release();
+                result.unwrap()
+            }
+        );
+        assert_eq!(won.seq, 2);
+        assert_not_empty(&loser.unwrap());
+        assert_replayed(store.clone(), &id, &[("refs/heads/other", &tip)], &[winner]).await;
+    }
+}
+
+#[tokio::test]
+async fn require_empty_lost_reply_preserves_later_writes() {
+    use walgit_store::fault::{FaultPlan, FaultStore};
+    let cache = tempfile::tempdir().unwrap();
+    let store = MemoryStore::shared();
+    let link = FaultStore::new(store.clone(), "lost", 1);
+    let registry = Registry::new(link.clone(), Arc::new(make_config(cache.path(), 0)));
+    let id = repo_id("test", "uncertain");
+    let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+    let work = WorkRepo::new();
+    let tip = work.commit("first", "incoming");
+    let pack = ingest_pack_data(&handle, work.create_pack()).await;
+    let pair = make_txn(vec![("refs/heads/x", "", &tip), ("refs/heads/y", "", &tip)]);
+    link.set(FaultPlan {
+        p_err_after: 1.0,
+        only_keys: Some(vec!["manifest.pb".into()]),
+        deny_keys: vec!["manifest.pb".into()],
+        ..Default::default()
+    });
+    let result = handle
+        .publish_push_synced(pack, pair.clone(), HashMap::new(), true)
+        .await;
+    assert!(matches!(result, Err(walgit_wal::WalError::CommitUnknown(_))));
+    link.heal();
+    let later = make_txn(vec![("refs/tags/later", "", &tip)]);
+    let ordinary = handle
+        .publish_ref_update(later.clone(), HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(ordinary.seq, 2);
+    assert_replayed(
+        store,
+        &id,
+        &[
+            ("refs/heads/x", &tip),
+            ("refs/heads/y", &tip),
+            ("refs/tags/later", &tip),
+        ],
+        &[pair, later],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn test_concurrent_different_refs() {
     let cache = tempfile::tempdir().unwrap();
@@ -2709,6 +2926,7 @@ async fn a_landed_cas_is_ok_even_when_the_local_apply_fails_and_the_next_sync_re
             Some(ingested),
             make_txn(vec![("refs/heads/main", &c0, &c1)]),
             HashMap::new(),
+            false,
         )
         .await;
     assert!(
@@ -2884,7 +3102,12 @@ async fn lost_cas_reply_is_resolved_or_unknown_without_losing_the_commit() {
         });
         let reference = format!("refs/heads/{name}");
         let result = handle
-            .publish_push_synced(None, make_txn(vec![(&reference, "", &tip)]), HashMap::new())
+            .publish_push_synced(
+                None,
+                make_txn(vec![(&reference, "", &tip)]),
+                HashMap::new(),
+                false,
+            )
             .await;
         if hide_evidence {
             assert!(matches!(

@@ -63,6 +63,8 @@ pub(crate) struct PublishRequest {
     pub(crate) meta: HashMap<String, String>,
     /// True when receive-pack already performed the request freshness check.
     pub(crate) synced: bool,
+    /// Admission only: committed transactions replay without preconditions.
+    pub(crate) require_empty: bool,
     /// Explicit entry time (history replay); None = now. Validated monotonic
     /// (>= the head entry's `created_at`) before the batch is written.
     pub(crate) created_at: Option<prost_types::Timestamp>,
@@ -361,10 +363,18 @@ pub(crate) async fn cas_landed(
 pub(crate) fn verify_txn(
     txn: &RefTransaction,
     refs: &walgit_git::RefView,
+    require_empty: bool,
 ) -> Vec<(String, Result<(), RefError>)> {
+    let blocked = require_empty && !refs.is_empty();
     txn.updates
         .iter()
         .map(|u| {
+            if blocked {
+                return (
+                    u.name.clone(),
+                    Err(RefError::Rejected("repository is not empty".into())),
+                );
+            }
             // Symbolic ref update (HEAD -> target): oids empty, new_symbolic_target set
             if !u.new_symbolic_target.is_empty() {
                 return (u.name.clone(), Ok(()));
@@ -402,7 +412,9 @@ pub(crate) fn is_null_oid(hex: &str) -> bool {
 /// Update the working ref map with a txn's new values.
 pub(crate) fn apply_txn_to_map(txn: &RefTransaction, refs: &mut walgit_git::RefView) {
     for u in &txn.updates {
-        if !u.new_symbolic_target.is_empty() {
+        if u.name == "HEAD" && !u.new_symbolic_target.is_empty() {
+            refs.set_head_target(u.new_symbolic_target.clone());
+        } else if !u.new_symbolic_target.is_empty() {
             refs.set(&u.name, u.new_symbolic_target.clone());
         } else if is_null_oid(&u.new_oid) {
             refs.remove(&u.name);
@@ -524,6 +536,10 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
     loop {
         // 1. Sync to get current manifest + refs. CAS retries must re-sync;
         // the first attempt may reuse receive-pack's request sync.
+        if attempts > 0 {
+            // Contention invalidates even a still-warm freshness TTL.
+            handle.last_freshness.lock().take();
+        }
         if (attempts > 0 || needs_initial_sync)
             && let Err(e) = handle.sync_impl().instrument(span.clone()).await
         {
@@ -548,7 +564,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         let mut verified: Vec<Verified> = Vec::with_capacity(batch.len());
         let mut floor: Option<std::time::SystemTime> = *handle.last_entry_time.lock();
         for req in &batch {
-            let mut per_ref = verify_txn(&req.txn, &working_refs);
+            let mut per_ref = verify_txn(&req.txn, &working_refs, req.require_empty);
             let changes = req.pack.is_some()
                 || req.txn.updates.iter().any(|update| {
                     if !update.new_symbolic_target.is_empty() {
@@ -660,11 +676,12 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         };
 
         // Pack uploads (idempotent, content-addressed) run alongside the slot claim.
-        let upload_futures = batch.iter().filter_map(|req| {
-            req.pack
-                .as_ref()
-                .map(|pack| upload_pack(&handle.store, pack))
-        });
+        let upload_futures = batch
+            .iter()
+            .zip(&verified)
+            .filter(|(_, v)| v.valid)
+            .filter_map(|(req, _)| req.pack.as_ref())
+            .map(|pack| upload_pack(&handle.store, pack));
         let pack_uploads = async move {
             for result in futures::future::join_all(upload_futures).await {
                 result?;
